@@ -54,8 +54,8 @@
 //!
 //! ```toml
 //! [dependencies]
-//! laravel-rust = { version = "0.1", features = ["database-postgres"] }
-//! laravel-rust-event-sourcing = { version = "0.1", features = ["database"] }
+//! laravel-rust = { version = "0.4", features = ["database-postgres"] }
+//! laravel-rust-event-sourcing = { version = "0.2", features = ["database"] }
 //! ```
 //!
 //! Then either call `.with_migrations()` on [`EventSourcingServiceProvider`] or create a
