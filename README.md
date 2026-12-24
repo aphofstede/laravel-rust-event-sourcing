@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/n7olkachev/laravel-rust-event-sourcing/actions/workflows/ci.yml/badge.svg)](https://github.com/n7olkachev/laravel-rust-event-sourcing/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-1C1B18.svg)](LICENSE)
-[![Laravel for Rust](https://img.shields.io/badge/Laravel%20for%20Rust-0.4-F53003.svg)](https://laravel.com/rust)
+[![Laravel for Rust](https://img.shields.io/badge/Laravel%20for%20Rust-0.5-F53003.svg)](https://laravel.com/rust)
 
 <p align="center">
   <picture>
@@ -51,7 +51,7 @@ If your application uses a Laravel database driver (`database-sqlite`, `database
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.4", features = ["database-postgres"] }
+laravel-rust = { version = "0.5", features = ["database-postgres"] }
 laravel-rust-event-sourcing = { version = "0.2", features = ["database"] }
 ```
 
