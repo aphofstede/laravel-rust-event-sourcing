@@ -257,3 +257,139 @@ async fn sql_dialect_end_to_end_contract_idempotency_transactions_and_catch_up()
     })
     .await;
 }
+
+/// Fails with a deadlock, as PostgreSQL reports it, until it has used up `deadlocks`.
+#[cfg(feature = "postgres")]
+#[derive(Clone, Default)]
+struct DeadlockingProjector {
+    deadlocks: Arc<Mutex<u32>>,
+}
+
+#[cfg(feature = "postgres")]
+impl TypedProjector for DeadlockingProjector {
+    type Event = LedgerEvent;
+
+    fn name(&self) -> &'static str {
+        "deadlocking"
+    }
+
+    fn aggregate_types(&self) -> &'static [&'static str] {
+        &[Ledger::TYPE]
+    }
+
+    async fn handle(&self, _envelope: &EventEnvelope<LedgerEvent>) -> Result<()> {
+        let deadlocks = {
+            let mut left = self.deadlocks.lock().unwrap();
+            let deadlocks = *left > 0;
+            *left = left.saturating_sub(1);
+            deadlocks
+        };
+        if deadlocks {
+            db::default_connection()?
+                .query("DO $$ BEGIN RAISE EXCEPTION 'deadlock detected' USING ERRCODE = 'deadlock_detected'; END $$")
+                .statement()
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn reset(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn a_deadlock_in_a_transactional_projector_is_retried_unless_the_transaction_is_the_callers()
+{
+    let url = database_url();
+    if !url.starts_with("postgres") {
+        return;
+    }
+    let suffix = uuid::Uuid::now_v7().simple().to_string();
+    let suffix = &suffix[suffix.len() - 8..];
+    let tables = TableNames {
+        events: format!("es_events_{suffix}"),
+        snapshots: format!("es_snaps_{suffix}"),
+        checkpoints: format!("es_cps_{suffix}"),
+        idempotency: format!("es_idem_{suffix}"),
+    };
+    let projector = DeadlockingProjector::default();
+
+    let tables_cfg = tables.clone();
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(move |config, _| {
+            config.database.default = "primary".into();
+            config
+                .database
+                .add_connection("primary", ConnectionConfig::new(url));
+
+            let es = config.section_mut::<EventSourcingConfig>();
+            es.driver = "database".into();
+            es.events_table = tables_cfg.events;
+            es.snapshots_table = tables_cfg.snapshots;
+            es.checkpoints_table = tables_cfg.checkpoints;
+            es.idempotency_table = tables_cfg.idempotency;
+        })
+        .with_providers(|providers| {
+            providers.add(
+                EventSourcingServiceProvider::new()
+                    .aggregate::<Ledger>()
+                    .transactional_projector(projector.clone()),
+            );
+        })
+        .create();
+
+    app.scope(async || {
+        db::transaction(async |tx| {
+            laravel_rust_event_sourcing::database::create_tables_with_names(tx, &tables).await
+        })
+        .await
+        .unwrap();
+        let ledgers = laravel::resolve::<Repository<Ledger>>().await.unwrap();
+
+        *projector.deadlocks.lock().unwrap() = 6;
+        ledgers.execute("l-1", LedgerCmd::Credit(1)).await.unwrap();
+        assert_eq!(ledgers.events("l-1").await.unwrap().len(), 1);
+
+        *projector.deadlocks.lock().unwrap() = 7;
+        let err = ledgers
+            .execute("l-1", LedgerCmd::Credit(2))
+            .await
+            .unwrap_err();
+        assert_eq!(*projector.deadlocks.lock().unwrap(), 0);
+        let Error::Laravel(cause) = err.root_cause() else {
+            panic!("unexpected cause: {err}");
+        };
+        let database = cause.downcast_ref::<db::DatabaseError>().unwrap();
+        assert_eq!(
+            database.as_server_error().unwrap().kind,
+            db::ErrorKind::Deadlock
+        );
+
+        // Only the caller can run its own transaction again.
+        *projector.deadlocks.lock().unwrap() = 6;
+        let _ = db::transaction(async |_| {
+            Ok(ledgers
+                .execute("l-1", LedgerCmd::Credit(3))
+                .await
+                .map(|_| ())?)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(*projector.deadlocks.lock().unwrap(), 5);
+        assert_eq!(ledgers.events("l-1").await.unwrap().len(), 1);
+
+        let conn = db::default_connection().unwrap();
+        for table in [
+            &tables.idempotency,
+            &tables.checkpoints,
+            &tables.snapshots,
+            &tables.events,
+        ] {
+            let _ = conn.schema().drop_if_exists(table.as_str()).await;
+        }
+    })
+    .await;
+}

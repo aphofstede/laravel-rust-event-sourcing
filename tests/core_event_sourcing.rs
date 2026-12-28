@@ -792,7 +792,15 @@ async fn failing_projector_records_failed_checkpoint_and_catches_up_from_checkpo
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::ProjectorFailed { .. }));
+    let Error::ProjectorFailed {
+        message, source, ..
+    } = &err
+    else {
+        panic!("unexpected error: {err}");
+    };
+    assert_eq!(*message, source.to_string());
+    assert!(std::error::Error::source(&err).is_some());
+    assert!(!matches!(err.root_cause(), Error::ProjectorFailed { .. }));
 
     let status = harness.engine().status().await.unwrap();
     assert_eq!(status.projectors[0].status, CheckpointStatus::Failed);

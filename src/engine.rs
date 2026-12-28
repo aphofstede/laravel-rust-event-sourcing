@@ -22,7 +22,10 @@ use crate::reactor::{RawReactor, ReactionMode, RegisteredReactor, TypedReactor};
 use crate::replay::ReplayBuilder;
 use crate::repository::Repository;
 use crate::snapshot::{ErasedSnapshotStore, InMemorySnapshotStore, SnapshotPolicy, SnapshotStore};
-use crate::store::{AppendOutcome, ErasedEventStore, EventStore, InMemoryEventStore};
+use crate::store::{
+    AppendOutcome, ErasedEventStore, EventStore, InMemoryEventStore, MAX_LOCK_RETRIES,
+    lock_retry_delay,
+};
 use crate::types::{ExpectedVersion, NewEvent, Sequence, StoreStats, StoredEvent, StreamId};
 use crate::worker::CatchUpWorker;
 use crate::workflow::{WorkflowCancellerReactor, WorkflowResumerReactor, WorkflowStarterReactor};
@@ -419,29 +422,50 @@ impl EventSourcingEngine {
                 .any(|p| matches!(p.mode, ProjectionMode::Transactional));
 
             let outcome = if has_transactional {
-                self.inner
-                    .event_store
-                    .run_in_transaction(Box::pin(async {
-                        let appended = self
-                            .inner
-                            .event_store
-                            .append_idempotent(
-                                stream_id,
-                                aggregate_type,
-                                aggregate_id,
-                                expected,
-                                idempotency_key,
-                                events,
-                            )
-                            .await?;
+                let mut attempt = 0_u32;
+                loop {
+                    let events = events.clone();
+                    let result = self
+                        .inner
+                        .event_store
+                        .run_in_transaction(Box::pin(async {
+                            let appended = self
+                                .inner
+                                .event_store
+                                .append_idempotent(
+                                    stream_id,
+                                    aggregate_type,
+                                    aggregate_id,
+                                    expected,
+                                    idempotency_key,
+                                    events,
+                                )
+                                .await?;
 
-                        if !appended.deduplicated && !appended.events.is_empty() {
-                            self.run_projectors_by_mode(&appended.events, true).await?;
+                            if !appended.deduplicated && !appended.events.is_empty() {
+                                self.run_projectors_by_mode(&appended.events, true).await?;
+                            }
+
+                            Ok(appended)
+                        }))
+                        .await;
+
+                    match result {
+                        Err(err)
+                            if attempt < MAX_LOCK_RETRIES
+                                && self.inner.event_store.is_retryable(&err) =>
+                        {
+                            attempt += 1;
+                            tracing::debug!(
+                                stream_id = %stream_id,
+                                attempt,
+                                "retrying append and projectors after transient lock error"
+                            );
+                            tokio::time::sleep(lock_retry_delay(attempt)).await;
                         }
-
-                        Ok(appended)
-                    }))
-                    .await?
+                        result => break result?,
+                    }
+                }
             } else {
                 self.inner
                     .event_store

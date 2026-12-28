@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
@@ -286,6 +287,19 @@ pub trait EventStore: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<AppendOutcome>> {
         work
     }
+
+    /// Whether work that failed with `error` in [`run_in_transaction`](Self::run_in_transaction)
+    /// was rolled back completely and may succeed when it is run again, such as after a deadlock.
+    fn is_retryable(&self, _error: &Error) -> bool {
+        false
+    }
+}
+
+/// How often an append is tried again after a transient lock error.
+pub(crate) const MAX_LOCK_RETRIES: u32 = 6;
+
+pub(crate) fn lock_retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis(5 << attempt.min(6))
 }
 
 /// Object-safe erased wrapper over any [`EventStore`].
@@ -357,6 +371,9 @@ pub trait ErasedEventStore: Send + Sync + std::fmt::Debug + 'static {
         &'a self,
         work: BoxFuture<'a, Result<AppendOutcome>>,
     ) -> BoxFuture<'a, Result<AppendOutcome>>;
+
+    /// See [`EventStore::is_retryable`].
+    fn is_retryable(&self, error: &Error) -> bool;
 }
 
 impl<S: EventStore + std::fmt::Debug> ErasedEventStore for S {
@@ -462,6 +479,10 @@ impl<S: EventStore + std::fmt::Debug> ErasedEventStore for S {
         work: BoxFuture<'a, Result<AppendOutcome>>,
     ) -> BoxFuture<'a, Result<AppendOutcome>> {
         EventStore::run_in_transaction(self, work)
+    }
+
+    fn is_retryable(&self, error: &Error) -> bool {
+        EventStore::is_retryable(self, error)
     }
 }
 
