@@ -3,7 +3,6 @@
 //! Works across SQLite, PostgreSQL, and MySQL / MariaDB via `laravel::db`.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
@@ -16,7 +15,9 @@ use uuid::Uuid;
 use crate::checkpoint::{Checkpoint, CheckpointStatus, CheckpointStore};
 use crate::error::{Error, Result};
 use crate::snapshot::{SnapshotStore, StoredSnapshot};
-use crate::store::{AllEventsQuery, AppendOutcome, EventStore, StreamQuery};
+use crate::store::{
+    AllEventsQuery, AppendOutcome, EventStore, MAX_LOCK_RETRIES, StreamQuery, lock_retry_delay,
+};
 use crate::types::{
     EventMetadata, ExpectedVersion, NewEvent, Sequence, StoreStats, StoredEvent, StreamId,
     StreamSummary, Version, now_timestamp,
@@ -507,7 +508,6 @@ impl EventStore for DatabaseEventStore {
         let key_owned = idempotency_key.map(str::to_owned);
 
         let mut attempt = 0_u32;
-        let max_lock_retries = 6_u32;
 
         loop {
             let events_clone = events.clone();
@@ -689,17 +689,15 @@ impl EventStore for DatabaseEventStore {
 
             match tx_outcome {
                 Err(Error::Laravel(ref err))
-                    if was_root && is_transient_lock_error(err) && attempt < max_lock_retries =>
+                    if was_root && is_transient_lock_error(err) && attempt < MAX_LOCK_RETRIES =>
                 {
                     attempt += 1;
-                    let delay_ms = 5_u64.saturating_mul(1_u64 << attempt.min(6));
                     tracing::debug!(
                         stream_id = %stream_id_owned,
                         attempt,
-                        delay_ms,
                         "retrying event append after transient database lock/serialization error"
                     );
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    tokio::time::sleep(lock_retry_delay(attempt)).await;
                 }
                 Err(Error::ConcurrencyConflict {
                     stream_id: sid,
@@ -888,6 +886,15 @@ impl EventStore for DatabaseEventStore {
             let (result, _) = run_preserved_transaction(&connection, work).await;
             result
         })
+    }
+
+    fn is_retryable(&self, error: &Error) -> bool {
+        // Inside a caller's transaction, only the caller can start over...
+        let is_root = self
+            .connection()
+            .is_ok_and(|connection| !connection.in_transaction());
+
+        is_root && matches!(error.root_cause(), Error::Laravel(err) if is_transient_lock_error(err))
     }
 }
 

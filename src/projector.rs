@@ -259,6 +259,7 @@ impl<P: TypedProjector> ErasedProjector for TypedProjectorAdapter<P> {
                     projector: self.inner.name().to_owned(),
                     sequence: stored.sequence,
                     message: err.to_string(),
+                    source: Box::new(err),
                 })?;
 
             Ok(true)
@@ -325,6 +326,7 @@ impl<P: RawProjector> ErasedProjector for RawProjectorAdapter<P> {
                     projector: self.inner.name().to_owned(),
                     sequence: stored.sequence,
                     message: err.to_string(),
+                    source: Box::new(err),
                 })?;
 
             Ok(true)

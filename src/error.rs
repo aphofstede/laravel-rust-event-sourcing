@@ -76,6 +76,8 @@ pub enum Error {
         sequence: Sequence,
         /// Error message.
         message: String,
+        /// What the projector returned.
+        source: Box<Self>,
     },
 
     /// A reactor failed while reacting to a committed event.
@@ -182,6 +184,15 @@ impl Error {
         match self {
             Self::Domain(inner) => inner.downcast_ref::<E>(),
             _ => None,
+        }
+    }
+
+    /// Returns what a projector failed with, or this error itself if no projector was involved.
+    #[must_use]
+    pub fn root_cause(&self) -> &Self {
+        match self {
+            Self::ProjectorFailed { source, .. } => source.root_cause(),
+            error => error,
         }
     }
 
